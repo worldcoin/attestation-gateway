@@ -8,6 +8,7 @@
   "name": "attestation-gateway"
   "tags":
   - "code-lang:rust"
+  - "compliance:soc2"
 "spec":
   "lifecycle": "production"
   "owner": "app-platform"
