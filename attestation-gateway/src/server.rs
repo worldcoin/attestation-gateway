@@ -1,7 +1,8 @@
 use std::{env, future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
 
 use crate::{
-    android::{AndroidAttestationService, AndroidRiskEvaluator},
+    GatewayExtensions,
+    android::AndroidAttestationService,
     audience_authorizer::AudienceAuthorizer,
     aws_clients::AwsClients,
     kinesis::KinesisPublisher,
@@ -31,8 +32,12 @@ pub async fn start(
     aws_config: aws_config::SdkConfig,
     global_config: GlobalConfig,
     kinesis_client: KinesisClient,
-    android_risk_evaluator: Arc<dyn AndroidRiskEvaluator>,
+    extensions: GatewayExtensions,
 ) {
+    let GatewayExtensions {
+        android_risk_evaluator,
+        attestation_observer,
+    } = extensions;
     let mut openapi = OpenApi {
         info: Info {
             title: "Attestation Gateway".to_string(),
@@ -77,6 +82,7 @@ pub async fn start(
         .layer(Extension(openapi))
         .layer(Extension(aws_clients))
         .layer(Extension(global_config))
+        .layer(Extension(Arc::clone(&attestation_observer)))
         .layer(CompressionLayer::new())
         .layer(Extension(kinesis_publisher.clone()))
         .layer(Extension(android_attestation_service))
@@ -120,7 +126,10 @@ pub async fn start(
             )
         }
     };
-    kinesis_publisher.shutdown().await;
+    tokio::join!(
+        kinesis_publisher.shutdown(),
+        attestation_observer.shutdown()
+    );
     drop(kinesis_publisher);
     if let Some(result) = result {
         result.expect("Failed to serve requests");

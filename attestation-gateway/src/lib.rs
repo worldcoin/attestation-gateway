@@ -2,6 +2,7 @@
 
 pub mod android;
 pub mod apple;
+pub mod attestation_observer;
 pub mod audience_authorizer;
 pub mod aws_clients;
 mod bootstrap;
@@ -16,4 +17,7 @@ pub mod routes;
 pub mod server;
 pub mod utils;
 
-pub use bootstrap::{start_from_env, start_from_env_with_android_risk_evaluator};
+pub use bootstrap::{
+    GatewayExtensions, start_from_env, start_from_env_with,
+    start_from_env_with_android_risk_evaluator,
+};

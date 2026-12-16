@@ -1,0 +1,65 @@
+//! Deployment hook that observes `POST /a` requests and their outcome without changing either.
+
+use std::{future::Future, pin::Pin};
+
+use serde_json::{Map, Value};
+
+use crate::utils::{BundleIdentifier, ErrorCode, Platform};
+
+/// Request facts handed to [`AttestationObserver::begin`] before issuance.
+pub struct AttestationRequestContext<'a> {
+    pub bundle_identifier: &'a BundleIdentifier,
+    /// `None` when the request carries both attestations or neither.
+    pub platform: Option<Platform>,
+    /// Top-level request fields the Gateway does not interpret, moved out of the request.
+    pub extensions: Map<String, Value>,
+}
+
+/// How issuance ended for an observed request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttestationOutcome {
+    Issued,
+    /// The request was refused with a client-visible error code.
+    Rejected(ErrorCode),
+    /// Issuance failed with an internal error.
+    Failed,
+}
+
+/// One observed request.
+///
+/// The Gateway calls [`Self::finish`] once issuance returns. When the request is cancelled
+/// first, for example by the request timeout, the observation is dropped without `finish`.
+pub trait AttestationObservation: Send {
+    fn finish(self: Box<Self>, outcome: AttestationOutcome);
+}
+
+/// Observes `POST /a` without affecting the response.
+///
+/// The default deployment uses [`NoopAttestationObserver`]. A deployment can supply its own
+/// through [`crate::GatewayExtensions`].
+pub trait AttestationObserver: Send + Sync {
+    /// Runs for every `/a` request whose body parses, before any check, so rejected requests
+    /// are observed too. It is on the request path and must not block or wait on I/O.
+    fn begin(
+        &self,
+        context: AttestationRequestContext<'_>,
+    ) -> Option<Box<dyn AttestationObservation>>;
+
+    /// Runs once after the server stops accepting requests, alongside the analytics drain.
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// Observes nothing.
+#[derive(Debug, Default)]
+pub struct NoopAttestationObserver;
+
+impl AttestationObserver for NoopAttestationObserver {
+    fn begin(
+        &self,
+        _context: AttestationRequestContext<'_>,
+    ) -> Option<Box<dyn AttestationObservation>> {
+        None
+    }
+}
