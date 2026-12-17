@@ -16,13 +16,23 @@ pub struct AttestationRequestContext<'a> {
 }
 
 /// How issuance ended for an observed request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `reason` is the server-side cause, such as `boot_not_verified`, the same tag the
+/// `attestation_gateway.android_error` metric carries. The client never sees it: several
+/// reasons share one client-visible code so that rejections don't aid attestation probing.
+/// It is `None` when the code alone says what happened, for example `nonce_not_found`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttestationOutcome {
     Issued,
     /// The request was refused with a client-visible error code.
-    Rejected(ErrorCode),
+    Rejected {
+        code: ErrorCode,
+        reason: Option<String>,
+    },
     /// Issuance failed with an internal error.
-    Failed,
+    Failed {
+        reason: Option<String>,
+    },
 }
 
 /// One observed request.

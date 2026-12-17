@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -27,7 +30,11 @@ use crate::{
     utils::AndroidResponseKeys,
 };
 
-async fn mock_nonce_db() -> (ConnectionManager, JoinHandle<()>) {
+/// Redis reply for a nonce that was never issued.
+const NO_NONCE: &[u8] = b"$-1\r\n";
+
+/// Answers the one `GETDEL` for `test-nonce` with `reply`, or never answers when it is `None`.
+async fn mock_nonce_db(reply: Option<Vec<u8>>) -> (ConnectionManager, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let info = format!("redis://{}", listener.local_addr().unwrap())
         .into_connection_info()
@@ -41,7 +48,10 @@ async fn mock_nonce_db() -> (ConnectionManager, JoinHandle<()>) {
         let mut received = vec![0; expected.len()];
         socket.read_exact(&mut received).await.unwrap();
         assert_eq!(received, expected);
-        socket.write_all(b"$-1\r\n").await.unwrap();
+        match reply {
+            Some(reply) => socket.write_all(&reply).await.unwrap(),
+            None => std::future::pending().await,
+        }
     });
     let client = redis::Client::open(info.set_redis_settings(settings)).unwrap();
     let config = ConnectionManagerConfig::new()
@@ -54,7 +64,11 @@ async fn mock_nonce_db() -> (ConnectionManager, JoinHandle<()>) {
 }
 
 async fn test_router() -> (Router, JoinHandle<()>) {
-    let (redis, nonce_server) = mock_nonce_db().await;
+    test_router_with(Some(NO_NONCE.to_vec())).await
+}
+
+async fn test_router_with(nonce_reply: Option<Vec<u8>>) -> (Router, JoinHandle<()>) {
+    let (redis, nonce_server) = mock_nonce_db(nonce_reply).await;
     let mut revocations = mockito::Server::new_async().await;
     let revocation_mock = revocations
         .mock("GET", "/status")
@@ -132,6 +146,8 @@ async fn post(router: &Router, body: Value) -> Response {
 #[derive(Clone, Default)]
 struct RecordingObserver {
     records: Arc<Mutex<Vec<Record>>>,
+    /// Observations begun and not yet dropped.
+    live: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +161,13 @@ struct Record {
 struct RecordingObservation {
     records: Arc<Mutex<Vec<Record>>>,
     index: usize,
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for RecordingObservation {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl AttestationObserver for RecordingObserver {
@@ -159,9 +182,11 @@ impl AttestationObserver for RecordingObserver {
             extensions: context.extensions,
             outcome: None,
         });
+        self.live.fetch_add(1, Ordering::SeqCst);
         Some(Box::new(RecordingObservation {
             records: Arc::clone(&self.records),
             index: records.len() - 1,
+            live: Arc::clone(&self.live),
         }))
     }
 }
@@ -220,14 +245,20 @@ async fn observer_receives_unrecognized_fields_and_the_outcome() {
         bundle_identifier: BundleIdentifier::OrgWorldId,
         platform: Some(Platform::Android),
         extensions: extensions.clone(),
-        outcome: Some(AttestationOutcome::Rejected(ErrorCode::Forbidden)),
+        outcome: Some(AttestationOutcome::Rejected {
+            code: ErrorCode::Forbidden,
+            reason: None,
+        }),
     };
     extensions.insert("nested".to_string(), json!({"n": 1}));
     let nonce_not_found = Record {
         bundle_identifier: BundleIdentifier::ComWorldcoinStaging,
         platform: Some(Platform::Android),
         extensions,
-        outcome: Some(AttestationOutcome::Rejected(ErrorCode::NonceNotFound)),
+        outcome: Some(AttestationOutcome::Rejected {
+            code: ErrorCode::NonceNotFound,
+            reason: None,
+        }),
     };
     assert_eq!(observer.take(), [forbidden, nonce_not_found]);
 }
@@ -308,5 +339,127 @@ fn unrecognized_fields_are_collected_without_changing_known_fields() {
     assert_eq!(
         request.extensions.keys().collect::<Vec<_>>(),
         ["client_field"]
+    );
+}
+
+/// Redis reply holding the token details stored for `test-nonce` by `/c`.
+fn issued_nonce() -> Vec<u8> {
+    let details = json!({"aud": "toolsforhumanity.com", "exp_max": 4_102_444_800_i64}).to_string();
+    format!("${}\r\n{details}\r\n", details.len()).into_bytes()
+}
+
+#[tokio::test]
+async fn observer_gets_the_android_reason_the_client_never_sees() {
+    let (router, nonce_server) = test_router_with(Some(issued_nonce())).await;
+    let observer = RecordingObserver::default();
+    let router = observer.layer(router);
+
+    // "certificate" is not a DER certificate, so the chain cannot be built.
+    let response = post(&router, android_request("com.worldcoin.staging")).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    nonce_server.await.unwrap();
+
+    let [record] = &observer.take()[..] else {
+        panic!("expected one observation");
+    };
+    let Some(AttestationOutcome::Rejected {
+        code,
+        reason: Some(reason),
+    }) = &record.outcome
+    else {
+        panic!(
+            "expected a rejection with a reason, got {:?}",
+            record.outcome
+        );
+    };
+    assert_eq!(*code, ErrorCode::AttestationRejected);
+    assert!(
+        reason.starts_with("cert_chain_builder_build_chain_"),
+        "{reason}"
+    );
+    assert!(body.contains("attestation_rejected"), "{body}");
+    assert!(!body.contains(reason.as_str()), "{body}");
+}
+
+#[tokio::test]
+async fn internal_errors_are_reported_as_failed() {
+    let (router, nonce_server) = test_router_with(Some(b"-ERR unavailable\r\n".to_vec())).await;
+    let observer = RecordingObserver::default();
+    let router = observer.layer(router);
+
+    let response = post(&router, android_request("com.worldcoin.staging")).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    nonce_server.await.unwrap();
+
+    let records = observer.take();
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r.outcome.clone())
+            .collect::<Vec<_>>(),
+        [Some(AttestationOutcome::Failed { reason: None })]
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_request_drops_its_observation_without_an_outcome() {
+    let (router, nonce_server) = test_router_with(None).await;
+    let observer = RecordingObserver::default();
+    let router = observer
+        .layer(router)
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_millis(100),
+        ));
+
+    let response = post(&router, android_request("com.worldcoin.staging")).await;
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+
+    let records = observer.take();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].outcome, None);
+    assert_eq!(observer.live.load(Ordering::SeqCst), 0);
+
+    nonce_server.abort();
+    assert!(nonce_server.await.unwrap_err().is_cancelled());
+}
+
+#[test]
+fn outcomes_map_from_the_issuance_result() {
+    let error = |code, reason: Option<&str>| -> Result<(), IssueError> {
+        Err(IssueError {
+            error: RequestError {
+                code,
+                details: None,
+            },
+            reason: reason.map(str::to_string),
+        })
+    };
+    assert_eq!(
+        outcome(&Ok::<_, IssueError>(())),
+        AttestationOutcome::Issued
+    );
+    assert_eq!(
+        outcome(&error(
+            ErrorCode::InternalServerError,
+            Some("revocation_list_fetch")
+        )),
+        AttestationOutcome::Failed {
+            reason: Some("revocation_list_fetch".to_string())
+        }
+    );
+    assert_eq!(
+        outcome(&error(
+            ErrorCode::AttestationRejected,
+            Some("risk_evaluator_rejected")
+        )),
+        AttestationOutcome::Rejected {
+            code: ErrorCode::AttestationRejected,
+            reason: Some("risk_evaluator_rejected".to_string())
+        }
     );
 }

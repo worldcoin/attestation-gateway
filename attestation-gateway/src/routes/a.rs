@@ -53,6 +53,38 @@ fn bad_request(details: impl Into<String>) -> RequestError {
     }
 }
 
+/// An `/a` failure and its server-side reason. The client gets only `error`; the reason goes
+/// to the attestation observer.
+struct IssueError {
+    error: RequestError,
+    reason: Option<String>,
+}
+
+impl From<RequestError> for IssueError {
+    fn from(error: RequestError) -> Self {
+        Self {
+            error,
+            reason: None,
+        }
+    }
+}
+
+/// The observer's view of how issuance ended.
+fn outcome<T>(result: &Result<T, IssueError>) -> AttestationOutcome {
+    match result {
+        Ok(_) => AttestationOutcome::Issued,
+        Err(IssueError { error, reason }) if error.code == ErrorCode::InternalServerError => {
+            AttestationOutcome::Failed {
+                reason: reason.clone(),
+            }
+        }
+        Err(IssueError { error, reason }) => AttestationOutcome::Rejected {
+            code: error.code,
+            reason: reason.clone(),
+        },
+    }
+}
+
 /// Upper bound for `/a` request bodies, well above current requests. Larger bodies get `413`
 /// before the handler runs, in place of axum's 2 MB default.
 pub const MAX_BODY_BYTES: usize = 128 * 1024;
@@ -199,7 +231,7 @@ async fn validate_android_attestation_and_get_device_public_key(
     request: &Request,
     token_details: &TokenDetails,
     session_id: &str,
-) -> Result<Vec<u8>, RequestError> {
+) -> Result<Vec<u8>, IssueError> {
     let raw_cert_chain = request
         .android_attestation
         .as_ref()
@@ -220,7 +252,10 @@ async fn validate_android_attestation_and_get_device_public_key(
         }),
     )
     .await
-    .map_err(|e| map_android_attestation_error(&e, session_id))?;
+    .map_err(|e| IssueError {
+        error: map_android_attestation_error(&e, session_id),
+        reason: Some(e.reason_tag()),
+    })?;
 
     if let Some(os_patch_level_delta) = attestation_output.os_patch_level_delta {
         metrics::gauge!("attestation_gateway.android_os_patch_level_delta")
@@ -271,15 +306,9 @@ pub async fn handler(
     .await;
 
     if let Some(observation) = observation {
-        observation.finish(match &result {
-            Ok(_) => AttestationOutcome::Issued,
-            Err(error) if error.code == ErrorCode::InternalServerError => {
-                AttestationOutcome::Failed
-            }
-            Err(error) => AttestationOutcome::Rejected(error.code),
-        });
+        observation.finish(outcome(&result));
     }
-    result
+    result.map_err(|error| error.error)
 }
 
 async fn issue_credential(
@@ -290,7 +319,7 @@ async fn issue_credential(
     aws_clients: AwsClients,
     headers: HeaderMap,
     request: Request,
-) -> Result<Json<Response>, RequestError> {
+) -> Result<Json<Response>, IssueError> {
     let session_id = client_session_id(&headers);
     let tracing_span =
         tracing::span!(tracing::Level::DEBUG, "a", endpoint = "/a", session_id = %session_id);
@@ -357,7 +386,7 @@ async fn issue_credential(
 
     let exp = match request.exp {
         Some(exp) if exp > token_details.exp_max => {
-            return Err(bad_request("Exp is greater than token exp max"));
+            return Err(bad_request("Exp is greater than token exp max").into());
         }
         Some(exp) => exp,
         None => token_details.exp_max,
