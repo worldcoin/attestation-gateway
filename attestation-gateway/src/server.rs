@@ -27,6 +27,11 @@ pub fn get_timeout_layer(timeout: Option<u64>) -> TimeoutLayer {
     TimeoutLayer::with_status_code(axum::http::StatusCode::REQUEST_TIMEOUT, timeout)
 }
 
+/// How long shutdown waits for the attestation observer. It runs alongside the 10-second
+/// analytics drain, so with the HTTP drain the process still exits before ECS's 30-second
+/// stop deadline.
+pub const OBSERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn start(
     redis: ConnectionManager,
     aws_config: aws_config::SdkConfig,
@@ -126,10 +131,13 @@ pub async fn start(
             )
         }
     };
-    tokio::join!(
+    let ((), observer_shutdown) = tokio::join!(
         kinesis_publisher.shutdown(),
-        attestation_observer.shutdown()
+        tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, attestation_observer.shutdown())
     );
+    if observer_shutdown.is_err() {
+        tracing::warn!("Attestation observer shutdown deadline exceeded");
+    }
     drop(kinesis_publisher);
     if let Some(result) = result {
         result.expect("Failed to serve requests");

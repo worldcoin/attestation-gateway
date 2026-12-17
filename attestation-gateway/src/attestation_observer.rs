@@ -47,6 +47,9 @@ pub trait AttestationObservation: Send {
 ///
 /// The default deployment uses [`NoopAttestationObserver`]. A deployment can supply its own
 /// through [`crate::GatewayExtensions`].
+///
+/// Implementations must not panic: release builds abort on panic, so a panic in [`Self::begin`]
+/// or [`AttestationObservation::finish`] stops the whole process, not just the request.
 pub trait AttestationObserver: Send + Sync {
     /// Runs for every `/a` request whose body parses, before any check, so rejected requests
     /// are observed too. It is on the request path and must not block or wait on I/O.
@@ -56,6 +59,7 @@ pub trait AttestationObserver: Send + Sync {
     ) -> Option<Box<dyn AttestationObservation>>;
 
     /// Runs once after the server stops accepting requests, alongside the analytics drain.
+    /// The Gateway stops waiting after [`crate::server::OBSERVER_SHUTDOWN_TIMEOUT`].
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(std::future::ready(()))
     }
