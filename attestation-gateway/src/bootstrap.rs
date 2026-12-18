@@ -1,4 +1,8 @@
-use std::{env, fmt, sync::Arc};
+use std::{
+    env, fmt,
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+};
 
 use aws_sdk_kinesis::Client as KinesisClient;
 use dotenvy::dotenv;
@@ -7,10 +11,10 @@ use redis::aio::ConnectionManager;
 use regex::Regex;
 
 use crate::{
-    android::{AllowAllAndroidRiskEvaluator, AndroidRiskEvaluator},
+    android::{AllowAllAndroidRiskEvaluator, AndroidApp, AndroidRiskEvaluator},
     attestation_observer::{AttestationObserver, NoopAttestationObserver},
     server,
-    utils::GlobalConfig,
+    utils::{BundleIdentifier, GlobalConfig},
 };
 
 /// Deployment-provided behaviour plugged into the gateway. Each default leaves requests as the
@@ -26,6 +30,27 @@ impl Default for GatewayExtensions {
         Self {
             android_risk_evaluator: Arc::new(AllowAllAndroidRiskEvaluator),
             attestation_observer: Arc::new(NoopAttestationObserver),
+        }
+    }
+}
+
+/// Deployment-provided server settings. The default listens on every interface and accepts
+/// each bundle's own Android app.
+#[derive(Clone, Debug)]
+pub struct GatewayOptions {
+    /// The address the HTTP server binds; `PORT` selects the port.
+    pub listen_address: IpAddr,
+    /// Replaces the Android app each listed bundle accepts. Meant for local testing, so that
+    /// a build with its own application ID and signing key can run through `/a`; deployed
+    /// environments keep the default, which accepts each bundle's own app.
+    pub android_apps: Vec<(BundleIdentifier, AndroidApp)>,
+}
+
+impl Default for GatewayOptions {
+    fn default() -> Self {
+        Self {
+            listen_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            android_apps: Vec::new(),
         }
     }
 }
@@ -57,6 +82,20 @@ pub async fn start_from_env_with_android_risk_evaluator(
 /// Panics when required environment configuration is invalid or a required service cannot be
 /// initialized.
 pub async fn start_from_env_with(extensions: GatewayExtensions) {
+    Box::pin(start_from_env_with_options(
+        extensions,
+        GatewayOptions::default(),
+    ))
+    .await;
+}
+
+/// Starts the gateway with deployment-provided extensions and server settings.
+///
+/// # Panics
+///
+/// Panics when required environment configuration is invalid or a required service cannot be
+/// initialized.
+pub async fn start_from_env_with_options(extensions: GatewayExtensions, options: GatewayOptions) {
     // initialize logging early to make sure everything is reported
     tracing_subscriber::fmt()
         .json()
@@ -99,6 +138,7 @@ pub async fn start_from_env_with(extensions: GatewayExtensions) {
         GlobalConfig::from_env(),
         kinesis_client,
         extensions,
+        options,
     )
     .await;
 }

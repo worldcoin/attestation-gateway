@@ -106,6 +106,15 @@ pub struct AndroidAttestationService {
     rate_limit_service: RateLimitService,
     analytics_service: AnalyticsService,
     risk_evaluator: Arc<dyn AndroidRiskEvaluator>,
+    apps: Vec<(BundleIdentifier, AndroidApp)>,
+}
+
+/// An Android app a bundle accepts in place of its own, for local testing: the package name
+/// and the SHA-256 signing certificate digests its key attestation must carry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AndroidApp {
+    pub package_name: String,
+    pub certificate_digests: Vec<Vec<u8>>,
 }
 
 impl AndroidAttestationService {
@@ -123,7 +132,15 @@ impl AndroidAttestationService {
             rate_limit_service,
             analytics_service,
             risk_evaluator,
+            apps: Vec::new(),
         }
+    }
+
+    /// Replaces the Android app each listed bundle accepts.
+    #[must_use]
+    pub fn with_android_apps(mut self, apps: Vec<(BundleIdentifier, AndroidApp)>) -> Self {
+        self.apps = apps;
+        self
     }
 
     /// Loads bundled Android attestation root CAs and fetches the default Google revocation feed.
@@ -307,21 +324,13 @@ impl AndroidAttestationService {
             return Err(AndroidAttestationError::UnknownAttestationPackage);
         }
 
-        let expected_attestation_signature_digests = bundle_identifier
-            .android_certificate_sha256_digest_base64()
-            .ok_or(AndroidAttestationError::MissingCertificateDigest)?;
+        let expected = expected_app(&self.apps, bundle_identifier)?;
 
-        let matches_expected_digest = expected_attestation_signature_digests
-            .iter()
-            .map(|digest| Base64.decode(digest))
-            .collect::<Result<Vec<_>, DecodeError>>()
-            .map_err(AndroidAttestationError::BadCertificateDigestEncoding)?
-            .iter()
-            .any(|digest| {
-                cert_chain
-                    .session_cert()
-                    .contains_attestation_signature_digests(digest)
-            });
+        let matches_expected_digest = expected.certificate_digests.iter().any(|digest| {
+            cert_chain
+                .session_cert()
+                .contains_attestation_signature_digests(digest)
+        });
 
         if !matches_expected_digest {
             return Err(AndroidAttestationError::InvalidAttestationSignatureDigest);
@@ -329,7 +338,7 @@ impl AndroidAttestationService {
 
         if !cert_chain
             .session_cert()
-            .contains_package_name(&bundle_identifier.to_string())
+            .contains_package_name(&expected.package_name)
         {
             return Err(AndroidAttestationError::InvalidPackageName);
         }
@@ -454,6 +463,28 @@ impl AndroidAttestationError {
     }
 }
 
+/// The Android app `bundle` accepts: its replacement in `apps`, or the bundle's own package
+/// name and built-in signing certificates.
+fn expected_app(
+    apps: &[(BundleIdentifier, AndroidApp)],
+    bundle: &BundleIdentifier,
+) -> Result<AndroidApp, AndroidAttestationError> {
+    if let Some((_, app)) = apps.iter().find(|(known, _)| known == bundle) {
+        return Ok(app.clone());
+    }
+    let certificate_digests = bundle
+        .android_certificate_sha256_digest_base64()
+        .ok_or(AndroidAttestationError::MissingCertificateDigest)?
+        .iter()
+        .map(|digest| Base64.decode(digest))
+        .collect::<Result<Vec<_>, DecodeError>>()
+        .map_err(AndroidAttestationError::BadCertificateDigestEncoding)?;
+    Ok(AndroidApp {
+        package_name: bundle.to_string(),
+        certificate_digests,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +536,30 @@ mod tests {
             AndroidAttestationError::RiskRejected.to_error_code(),
             ErrorCode::AttestationRejected
         );
+    }
+
+    #[test]
+    fn android_app_replacement_applies_only_to_its_bundle() {
+        let local = AndroidApp {
+            package_name: "com.example.local".to_string(),
+            certificate_digests: vec![vec![7_u8; 32]],
+        };
+        let apps = vec![(BundleIdentifier::ComWorldcoinDev, local.clone())];
+        assert_eq!(
+            expected_app(&apps, &BundleIdentifier::ComWorldcoinDev).unwrap(),
+            local
+        );
+        let own = expected_app(&apps, &BundleIdentifier::ComWorldcoin).unwrap();
+        assert_eq!(
+            own,
+            expected_app(&[], &BundleIdentifier::ComWorldcoin).unwrap()
+        );
+        assert_eq!(own.package_name, "com.worldcoin");
+        assert!(!own.certificate_digests.is_empty());
+        assert!(!own.certificate_digests.contains(&vec![7_u8; 32]));
+        assert!(matches!(
+            expected_app(&apps, &BundleIdentifier::OrgWorldSandboxId),
+            Err(AndroidAttestationError::MissingCertificateDigest)
+        ));
     }
 }
