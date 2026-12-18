@@ -8,12 +8,30 @@ use regex::Regex;
 
 use crate::{
     android::{AllowAllAndroidRiskEvaluator, AndroidRiskEvaluator},
+    attestation_observer::{AttestationObserver, NoopAttestationObserver},
     server,
     utils::GlobalConfig,
 };
 
+/// Deployment-provided behaviour plugged into the gateway. Each default leaves requests as the
+/// public gateway handles them.
+#[derive(Clone)]
+pub struct GatewayExtensions {
+    pub android_risk_evaluator: Arc<dyn AndroidRiskEvaluator>,
+    pub attestation_observer: Arc<dyn AttestationObserver>,
+}
+
+impl Default for GatewayExtensions {
+    fn default() -> Self {
+        Self {
+            android_risk_evaluator: Arc::new(AllowAllAndroidRiskEvaluator),
+            attestation_observer: Arc::new(NoopAttestationObserver),
+        }
+    }
+}
+
 pub async fn start_from_env() {
-    start_from_env_with_android_risk_evaluator(Arc::new(AllowAllAndroidRiskEvaluator)).await;
+    start_from_env_with(GatewayExtensions::default()).await;
 }
 
 /// Starts the gateway with a deployment-provided Android risk evaluator.
@@ -25,6 +43,20 @@ pub async fn start_from_env() {
 pub async fn start_from_env_with_android_risk_evaluator(
     android_risk_evaluator: Arc<dyn AndroidRiskEvaluator>,
 ) {
+    start_from_env_with(GatewayExtensions {
+        android_risk_evaluator,
+        ..GatewayExtensions::default()
+    })
+    .await;
+}
+
+/// Starts the gateway with deployment-provided extensions.
+///
+/// # Panics
+///
+/// Panics when required environment configuration is invalid or a required service cannot be
+/// initialized.
+pub async fn start_from_env_with(extensions: GatewayExtensions) {
     // initialize logging early to make sure everything is reported
     tracing_subscriber::fmt()
         .json()
@@ -66,7 +98,7 @@ pub async fn start_from_env_with_android_risk_evaluator(
         aws_config,
         GlobalConfig::from_env(),
         kinesis_client,
-        android_risk_evaluator,
+        extensions,
     )
     .await;
 }
