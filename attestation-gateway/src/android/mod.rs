@@ -19,7 +19,7 @@ mod serde_hex;
 mod session_cert;
 
 pub use android_attestation_service::{
-    AndroidAttestationError, AndroidAttestationOutput, AndroidAttestationService,
+    AndroidApp, AndroidAttestationError, AndroidAttestationOutput, AndroidAttestationService,
 };
 pub use cert_chain::{CertChain, CertSerial};
 pub use intermediate_cert::IntermediateCert;
