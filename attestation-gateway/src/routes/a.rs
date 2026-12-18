@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::aws_clients::AwsClients;
 
 use axum::{Extension, Json, http::HeaderMap};
@@ -12,11 +14,14 @@ use openssl::{
 };
 use redis::aio::ConnectionManager;
 use schemars::JsonSchema;
+use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
 use crate::{
     android::{AndroidAttestationError, AndroidAttestationInput, AndroidAttestationService},
-    apple, keys, kms_jws,
+    apple,
+    attestation_observer::{AttestationObserver, AttestationOutcome, AttestationRequestContext},
+    keys, kms_jws,
     nonces::{NonceDb, NonceDbError, TokenDetails},
     utils::{
         BundleIdentifier, ClientException, ErrorCode, GlobalConfig, Platform, RequestError,
@@ -48,7 +53,44 @@ fn bad_request(details: impl Into<String>) -> RequestError {
     }
 }
 
-#[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema)]
+/// An `/a` failure and its server-side reason. The client gets only `error`; the reason goes
+/// to the attestation observer.
+struct IssueError {
+    error: RequestError,
+    reason: Option<String>,
+}
+
+impl From<RequestError> for IssueError {
+    fn from(error: RequestError) -> Self {
+        Self {
+            error,
+            reason: None,
+        }
+    }
+}
+
+/// The observer's view of how issuance ended.
+fn outcome<T>(result: &Result<T, IssueError>) -> AttestationOutcome {
+    match result {
+        Ok(_) => AttestationOutcome::Issued,
+        Err(IssueError { error, reason }) if error.code == ErrorCode::InternalServerError => {
+            AttestationOutcome::Failed {
+                reason: reason.clone(),
+            }
+        }
+        Err(IssueError { error, reason }) => AttestationOutcome::Rejected {
+            code: error.code,
+            reason: reason.clone(),
+        },
+    }
+}
+
+/// Upper bound for `/a` request bodies, well above current requests. Larger bodies get `413`
+/// before the handler runs, in place of axum's 2 MB default.
+pub const MAX_BODY_BYTES: usize = 128 * 1024;
+
+// Not `Debug` or `Serialize`: `extensions` holds client fields the gateway does not log.
+#[derive(serde::Deserialize, JsonSchema)]
 pub struct Request {
     pub nonce: String,
     pub exp: Option<i64>,
@@ -57,6 +99,9 @@ pub struct Request {
     pub apple_attestation: Option<String>,
     pub android_attestation: Option<Vec<String>>,
     pub device_model: Option<String>,
+    /// Fields the gateway does not interpret, handed to the deployment's attestation observer.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema)]
@@ -186,7 +231,7 @@ async fn validate_android_attestation_and_get_device_public_key(
     request: &Request,
     token_details: &TokenDetails,
     session_id: &str,
-) -> Result<Vec<u8>, RequestError> {
+) -> Result<Vec<u8>, IssueError> {
     let raw_cert_chain = request
         .android_attestation
         .as_ref()
@@ -207,7 +252,10 @@ async fn validate_android_attestation_and_get_device_public_key(
         }),
     )
     .await
-    .map_err(|e| map_android_attestation_error(&e, session_id))?;
+    .map_err(|e| IssueError {
+        error: map_android_attestation_error(&e, session_id),
+        reason: Some(e.reason_tag()),
+    })?;
 
     if let Some(os_patch_level_delta) = attestation_output.os_patch_level_delta {
         metrics::gauge!("attestation_gateway.android_os_patch_level_delta")
@@ -219,15 +267,59 @@ async fn validate_android_attestation_and_get_device_public_key(
     Ok(attestation_output.device_public_key)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Axum extracts independent gateway services"
+)]
 pub async fn handler(
     Extension(global_config): Extension<GlobalConfig>,
-    Extension(mut redis): Extension<ConnectionManager>,
-    Extension(mut nonce_db): Extension<NonceDb>,
-    Extension(mut android_attestation): Extension<AndroidAttestationService>,
+    Extension(redis): Extension<ConnectionManager>,
+    Extension(nonce_db): Extension<NonceDb>,
+    Extension(android_attestation): Extension<AndroidAttestationService>,
     Extension(aws_clients): Extension<AwsClients>,
+    observer: Option<Extension<Arc<dyn AttestationObserver>>>,
     headers: HeaderMap,
-    Json(request): Json<Request>,
+    Json(mut request): Json<Request>,
 ) -> Result<Json<Response>, RequestError> {
+    let extensions = std::mem::take(&mut request.extensions);
+    let observation = observer.and_then(|Extension(observer)| {
+        observer.begin(AttestationRequestContext {
+            bundle_identifier: &request.bundle_identifier,
+            platform: infer_platform(&request).ok(),
+            extensions,
+        })
+    });
+
+    #[expect(
+        clippy::large_futures,
+        reason = "Keeping credential issuance inline avoids a per-request allocation"
+    )]
+    let result = issue_credential(
+        global_config,
+        redis,
+        nonce_db,
+        android_attestation,
+        aws_clients,
+        headers,
+        request,
+    )
+    .await;
+
+    if let Some(observation) = observation {
+        observation.finish(outcome(&result));
+    }
+    result.map_err(|error| error.error)
+}
+
+async fn issue_credential(
+    global_config: GlobalConfig,
+    mut redis: ConnectionManager,
+    mut nonce_db: NonceDb,
+    mut android_attestation: AndroidAttestationService,
+    aws_clients: AwsClients,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Json<Response>, IssueError> {
     let session_id = client_session_id(&headers);
     let tracing_span =
         tracing::span!(tracing::Level::DEBUG, "a", endpoint = "/a", session_id = %session_id);
@@ -294,7 +386,7 @@ pub async fn handler(
 
     let exp = match request.exp {
         Some(exp) if exp > token_details.exp_max => {
-            return Err(bad_request("Exp is greater than token exp max"));
+            return Err(bad_request("Exp is greater than token exp max").into());
         }
         Some(exp) => exp,
         None => token_details.exp_max,
@@ -419,6 +511,7 @@ mod tests {
             apple_attestation: None,
             android_attestation: None,
             device_model: None,
+            extensions: Map::new(),
         }
     }
 
@@ -486,3 +579,6 @@ mod tests {
         assert_eq!(payload.issuer(), Some("issuer"));
     }
 }
+
+#[cfg(test)]
+mod observer_tests;

@@ -17,9 +17,12 @@ use crate::utils::DataReport;
 
 const MAX_ATTEMPTS: u32 = 3;
 const INITIAL_BACKOFF_MS: u64 = 50;
+const ANALYTICS_STREAM: &str = "analytics";
 
 #[derive(Clone, Copy)]
 struct DeliveryConfig {
+    /// Metric tag naming the destination stream.
+    stream: &'static str,
     queue_capacity: usize,
     byte_capacity: usize,
     concurrency: usize,
@@ -30,6 +33,7 @@ struct DeliveryConfig {
 impl Default for DeliveryConfig {
     fn default() -> Self {
         Self {
+            stream: ANALYTICS_STREAM,
             queue_capacity: 256,
             byte_capacity: 16 * 1024 * 1024,
             concurrency: 8,
@@ -58,6 +62,7 @@ struct Shutdown {
 }
 
 struct PendingEvent {
+    stream: &'static str,
     payload: Vec<u8>,
     partition_key: String,
     queued_at: Instant,
@@ -69,7 +74,7 @@ struct PendingEvent {
 impl Drop for PendingEvent {
     fn drop(&mut self) {
         if !self.completed {
-            record_drop("cancelled");
+            record_drop(self.stream, "cancelled");
         }
     }
 }
@@ -82,6 +87,19 @@ impl KinesisPublisher {
             client,
             stream_arn.unwrap_or_default(),
             DeliveryConfig::default(),
+        )
+    }
+
+    /// Starts bounded, best-effort delivery to a dedicated stream whose metrics carry `stream`.
+    #[must_use]
+    pub fn start_stream(client: KinesisClient, stream_arn: String, stream: &'static str) -> Self {
+        Self::with_config(
+            client,
+            stream_arn,
+            DeliveryConfig {
+                stream,
+                ..DeliveryConfig::default()
+            },
         )
     }
 
@@ -103,45 +121,62 @@ impl KinesisPublisher {
 
     /// Enqueues without waiting for capacity or network I/O. Overload drops analytics.
     #[must_use]
+    pub fn enqueue(&self, report: &DataReport) -> bool {
+        self.enqueue_with(Uuid::new_v4().simple().to_string(), || report.as_vec())
+    }
+
+    /// Enqueues an already serialized record under `partition_key`, with the same bounds as
+    /// [`Self::enqueue`]. Retries resend these exact bytes.
+    #[must_use]
+    pub fn enqueue_record(&self, partition_key: String, payload: Vec<u8>) -> bool {
+        self.enqueue_with(partition_key, || Ok(payload))
+    }
+
     #[allow(
         clippy::significant_drop_tightening,
         reason = "Reserve capacity before serialization; send consumes the permit"
     )]
-    pub fn enqueue(&self, report: &DataReport) -> bool {
+    fn enqueue_with(
+        &self,
+        partition_key: String,
+        payload: impl FnOnce() -> eyre::Result<Vec<u8>>,
+    ) -> bool {
+        let stream = self.inner.config.stream;
         if !self.inner.enabled {
             return false;
         }
         let permit = match self.inner.sender.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(())) => {
-                record_drop("queue_full");
+                record_drop(stream, "queue_full");
                 return false;
             }
             Err(mpsc::error::TrySendError::Closed(())) => {
-                record_drop("closed");
+                record_drop(stream, "closed");
                 return false;
             }
         };
-        let Ok(payload) = report.as_vec() else {
-            record_drop("serialization");
+        let Ok(payload) = payload() else {
+            record_drop(stream, "serialization");
             return false;
         };
         let size = u32::try_from(payload.len()).unwrap_or(u32::MAX);
         let Ok(bytes) = Arc::clone(&self.inner.bytes).try_acquire_many_owned(size) else {
-            record_drop("byte_limit");
+            record_drop(stream, "byte_limit");
             return false;
         };
         let queued_at = Instant::now();
-        metrics::counter!("kinesis.enqueued").increment(1);
+        metrics::counter!("kinesis.enqueued", "stream" => stream).increment(1);
         permit.send(PendingEvent {
+            stream,
             payload,
-            partition_key: Uuid::new_v4().simple().to_string(),
+            partition_key,
             queued_at,
             deadline: queued_at + self.inner.config.delivery_timeout,
             _bytes: bytes,
             completed: false,
         });
-        metrics::gauge!("kinesis.queue_depth").set(gauge_count(
+        metrics::gauge!("kinesis.queue_depth", "stream" => stream).set(gauge_count(
             self.inner.sender.max_capacity() - self.inner.sender.capacity(),
         ));
         true
@@ -154,9 +189,14 @@ impl KinesisPublisher {
             let _ = signal.send(());
             match timeout(self.inner.config.drain_timeout, &mut task).await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "Kinesis analytics worker failed"),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, stream = self.inner.config.stream, "Kinesis worker failed");
+                }
                 Err(_) => {
-                    tracing::warn!("Kinesis analytics drain deadline exceeded");
+                    tracing::warn!(
+                        stream = self.inner.config.stream,
+                        "Kinesis drain deadline exceeded"
+                    );
                     task.abort();
                     let _ = task.await;
                 }
@@ -169,9 +209,16 @@ fn gauge_count(count: usize) -> f64 {
     f64::from(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
-fn record_drop(reason: &'static str) {
-    metrics::counter!("kinesis.dropped", "reason" => reason).increment(1);
-    metrics::counter!("attestation_gateway.kinesis_put_failure").increment(1);
+fn record_drop(stream: &'static str, reason: &'static str) {
+    metrics::counter!("kinesis.dropped", "stream" => stream, "reason" => reason).increment(1);
+    record_legacy_failure(stream);
+}
+
+/// Existing analytics monitors read this counter; other streams report only tagged metrics.
+fn record_legacy_failure(stream: &'static str) {
+    if stream == ANALYTICS_STREAM {
+        metrics::counter!("attestation_gateway.kinesis_put_failure").increment(1);
+    }
 }
 
 async fn deliver_events(
@@ -184,9 +231,10 @@ async fn deliver_events(
     let mut tasks = JoinSet::new();
     let mut closing = false;
     let mut input_done = false;
+    let stream = config.stream;
     while !input_done || !tasks.is_empty() {
-        metrics::gauge!("kinesis.queue_depth").set(gauge_count(receiver.len()));
-        metrics::gauge!("kinesis.in_flight").set(gauge_count(tasks.len()));
+        metrics::gauge!("kinesis.queue_depth", "stream" => stream).set(gauge_count(receiver.len()));
+        metrics::gauge!("kinesis.in_flight", "stream" => stream).set(gauge_count(tasks.len()));
         tokio::select! {
             _ = &mut stop, if !closing => {
                 closing = true;
@@ -201,24 +249,25 @@ async fn deliver_events(
             }
             result = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Err(error)) = result {
-                    tracing::warn!(%error, "Kinesis analytics task failed");
+                    tracing::warn!(%error, stream, "Kinesis delivery task failed");
                 }
             }
         }
     }
-    metrics::gauge!("kinesis.queue_depth").set(0.0);
-    metrics::gauge!("kinesis.in_flight").set(0.0);
+    metrics::gauge!("kinesis.queue_depth", "stream" => stream).set(0.0);
+    metrics::gauge!("kinesis.in_flight", "stream" => stream).set(0.0);
 }
 
 async fn deliver_event(client: KinesisClient, stream_arn: String, mut event: PendingEvent) {
+    let stream = event.stream;
     if Instant::now() >= event.deadline {
-        record_drop("expired");
+        record_drop(stream, "expired");
         event.completed = true;
         return;
     }
     let outcome = match timeout_at(event.deadline, publish(&client, &stream_arn, &event)).await {
         Ok(Ok(())) => {
-            metrics::counter!("kinesis.delivered").increment(1);
+            metrics::counter!("kinesis.delivered", "stream" => stream).increment(1);
             "delivered"
         }
         result => {
@@ -227,13 +276,14 @@ async fn deliver_event(client: KinesisClient, stream_arn: String, mut event: Pen
             } else {
                 "publish"
             };
-            metrics::counter!("kinesis.failed", "reason" => reason).increment(1);
-            metrics::counter!("attestation_gateway.kinesis_put_failure").increment(1);
-            tracing::warn!(reason, error = ?result, "Kinesis analytics delivery failed");
+            metrics::counter!("kinesis.failed", "stream" => stream, "reason" => reason)
+                .increment(1);
+            record_legacy_failure(stream);
+            tracing::warn!(stream, reason, error = ?result, "Kinesis delivery failed");
             reason
         }
     };
-    metrics::histogram!("kinesis.delivery.duration_seconds", "outcome" => outcome, "histogram" => "distribution")
+    metrics::histogram!("kinesis.delivery.duration_seconds", "stream" => stream, "outcome" => outcome, "histogram" => "distribution")
         .record(event.queued_at.elapsed().as_secs_f64());
     event.completed = true;
 }
@@ -258,7 +308,7 @@ async fn publish(
                 if !is_retryable_put_record_error(&error) || attempt == MAX_ATTEMPTS {
                     return Err(error);
                 }
-                metrics::counter!("kinesis.retries").increment(1);
+                metrics::counter!("kinesis.retries", "stream" => event.stream).increment(1);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = backoff_ms.saturating_mul(2);
             }
