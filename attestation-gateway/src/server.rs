@@ -1,7 +1,7 @@
 use std::{env, future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
 
 use crate::{
-    GatewayExtensions,
+    GatewayExtensions, GatewayOptions,
     android::AndroidAttestationService,
     audience_authorizer::AudienceAuthorizer,
     aws_clients::AwsClients,
@@ -38,6 +38,7 @@ pub async fn start(
     global_config: GlobalConfig,
     kinesis_client: KinesisClient,
     extensions: GatewayExtensions,
+    options: GatewayOptions,
 ) {
     let GatewayExtensions {
         android_risk_evaluator,
@@ -73,7 +74,8 @@ pub async fn start(
         android_risk_evaluator,
     )
     .await
-    .expect("failed to construct Android attestation service");
+    .expect("failed to construct Android attestation service")
+    .with_android_apps(options.android_apps);
 
     #[expect(clippy::let_underscore_future)] // do not await, it's a handler for background tasks
     let _ = android_attestation_service.spawn_refresh_loop();
@@ -102,7 +104,7 @@ pub async fn start(
         ));
 
     let address = SocketAddr::from((
-        [0, 0, 0, 0],
+        options.listen_address,
         env::var("PORT").map_or(8000, |p| p.parse().unwrap()),
     ));
     let listener = TcpListener::bind(&address)
