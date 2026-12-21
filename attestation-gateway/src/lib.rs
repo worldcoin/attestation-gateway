@@ -18,6 +18,6 @@ pub mod server;
 pub mod utils;
 
 pub use bootstrap::{
-    GatewayExtensions, start_from_env, start_from_env_with,
-    start_from_env_with_android_risk_evaluator,
+    GatewayExtensions, GatewayOptions, start_from_env, start_from_env_with,
+    start_from_env_with_android_risk_evaluator, start_from_env_with_options,
 };
