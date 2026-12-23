@@ -184,6 +184,7 @@ async fn expired_event_does_not_call_kinesis() {
     let backend = Backend::start(None).await;
     let bytes = Arc::new(Semaphore::new(1));
     let event = PendingEvent {
+        stream: ANALYTICS_STREAM,
         payload: Vec::new(),
         partition_key: "test".to_string(),
         queued_at: Instant::now() - Duration::from_secs(1),
@@ -252,4 +253,28 @@ async fn absent_stream_disables_delivery() {
     assert!(!publisher.enqueue(&report()));
     publisher.shutdown().await;
     assert_eq!(backend.state.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn raw_records_keep_their_partition_key_and_bytes_across_retries() {
+    let backend =
+        Backend::start(Some((StatusCode::INTERNAL_SERVER_ERROR, "InternalFailure"))).await;
+    let publisher = backend.publisher(DeliveryConfig {
+        stream: "secondary",
+        ..DeliveryConfig::default()
+    });
+    let record = b"{\"event_id\":\"1\"}\n".to_vec();
+    assert!(publisher.enqueue_record("event-1".to_string(), record.clone()));
+    backend.state.release.add_permits(MAX_ATTEMPTS as usize);
+    publisher.shutdown().await;
+
+    let bodies = backend.state.bodies.lock().await;
+    assert_eq!(bodies.len(), MAX_ATTEMPTS as usize);
+    for body in bodies.iter() {
+        assert_eq!(body["PartitionKey"], "event-1");
+        let payload = base64::engine::general_purpose::STANDARD
+            .decode(body["Data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(payload, record);
+    }
 }

@@ -1,7 +1,8 @@
 use std::{env, future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
 
 use crate::{
-    android::{AndroidAttestationService, AndroidRiskEvaluator},
+    GatewayExtensions,
+    android::AndroidAttestationService,
     audience_authorizer::AudienceAuthorizer,
     aws_clients::AwsClients,
     kinesis::KinesisPublisher,
@@ -26,13 +27,22 @@ pub fn get_timeout_layer(timeout: Option<u64>) -> TimeoutLayer {
     TimeoutLayer::with_status_code(axum::http::StatusCode::REQUEST_TIMEOUT, timeout)
 }
 
+/// How long shutdown waits for the attestation observer. It runs alongside the 10-second
+/// analytics drain, so with the HTTP drain the process still exits before ECS's 30-second
+/// stop deadline.
+pub const OBSERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn start(
     redis: ConnectionManager,
     aws_config: aws_config::SdkConfig,
     global_config: GlobalConfig,
     kinesis_client: KinesisClient,
-    android_risk_evaluator: Arc<dyn AndroidRiskEvaluator>,
+    extensions: GatewayExtensions,
 ) {
+    let GatewayExtensions {
+        android_risk_evaluator,
+        attestation_observer,
+    } = extensions;
     let mut openapi = OpenApi {
         info: Info {
             title: "Attestation Gateway".to_string(),
@@ -77,6 +87,7 @@ pub async fn start(
         .layer(Extension(openapi))
         .layer(Extension(aws_clients))
         .layer(Extension(global_config))
+        .layer(Extension(Arc::clone(&attestation_observer)))
         .layer(CompressionLayer::new())
         .layer(Extension(kinesis_publisher.clone()))
         .layer(Extension(android_attestation_service))
@@ -120,7 +131,13 @@ pub async fn start(
             )
         }
     };
-    kinesis_publisher.shutdown().await;
+    let ((), observer_shutdown) = tokio::join!(
+        kinesis_publisher.shutdown(),
+        tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, attestation_observer.shutdown())
+    );
+    if observer_shutdown.is_err() {
+        tracing::warn!("Attestation observer shutdown deadline exceeded");
+    }
     drop(kinesis_publisher);
     if let Some(result) = result {
         result.expect("Failed to serve requests");
