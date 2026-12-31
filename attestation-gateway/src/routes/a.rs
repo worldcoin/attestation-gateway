@@ -231,6 +231,7 @@ async fn validate_android_attestation_and_get_device_public_key(
     request: &Request,
     token_details: &TokenDetails,
     session_id: &str,
+    risk_flag: &mut Option<String>,
 ) -> Result<Vec<u8>, IssueError> {
     let raw_cert_chain = request
         .android_attestation
@@ -264,6 +265,13 @@ async fn validate_android_attestation_and_get_device_public_key(
         metrics::counter!("attestation_gateway.android_missing_os_patch_level").increment(1);
     }
 
+    if let Some(name) = attestation_output.risk_flag {
+        let reason = format!("risk_evaluator_flagged_{name}");
+        metrics::counter!("attestation_gateway.android_risk_flagged", "reason" => reason.clone())
+            .increment(1);
+        *risk_flag = Some(reason);
+    }
+
     Ok(attestation_output.device_public_key)
 }
 
@@ -290,6 +298,7 @@ pub async fn handler(
         })
     });
 
+    let mut risk_flag = None;
     #[expect(
         clippy::large_futures,
         reason = "Keeping credential issuance inline avoids a per-request allocation"
@@ -302,15 +311,23 @@ pub async fn handler(
         aws_clients,
         headers,
         request,
+        &mut risk_flag,
     )
     .await;
 
-    if let Some(observation) = observation {
+    if let Some(mut observation) = observation {
+        if let Some(reason) = &risk_flag {
+            observation.flagged(reason);
+        }
         observation.finish(outcome(&result));
     }
     result.map_err(|error| error.error)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The gateway services plus the sink for the risk evaluator's flag"
+)]
 async fn issue_credential(
     global_config: GlobalConfig,
     mut redis: ConnectionManager,
@@ -319,6 +336,7 @@ async fn issue_credential(
     aws_clients: AwsClients,
     headers: HeaderMap,
     request: Request,
+    risk_flag: &mut Option<String>,
 ) -> Result<Json<Response>, IssueError> {
     let session_id = client_session_id(&headers);
     let tracing_span =
@@ -376,6 +394,7 @@ async fn issue_credential(
                 &request,
                 &token_details,
                 session_id,
+                risk_flag,
             )
             .await?
         }

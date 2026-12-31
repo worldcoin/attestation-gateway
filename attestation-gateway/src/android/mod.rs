@@ -29,7 +29,7 @@ pub use key_description::{
 };
 pub use risk_evaluator::{
     AllowAllAndroidRiskEvaluator, AndroidAttestationInput, AndroidRiskContext, AndroidRiskDecision,
-    AndroidRiskEvaluator,
+    AndroidRiskEvaluator, MAX_RISK_REASON_BYTES, sanitized_risk_reason,
 };
 pub use root_cert::RootCert;
 pub use session_cert::SessionCert;

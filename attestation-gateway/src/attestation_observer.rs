@@ -40,6 +40,12 @@ pub enum AttestationOutcome {
 /// The Gateway calls [`Self::finish`] once issuance returns. When the request is cancelled
 /// first, for example by the request timeout, the observation is dropped without `finish`.
 pub trait AttestationObservation: Send {
+    /// Runs before [`Self::finish`] when the Android risk evaluator allowed the request with a
+    /// flag. `reason` is `risk_evaluator_flagged_<name>`, the tag the
+    /// `attestation_gateway.android_risk_flagged` metric carries. Issuance can still fail or be
+    /// rejected afterwards for another reason; `finish` reports that outcome. Ignored by default.
+    fn flagged(&mut self, _reason: &str) {}
+
     fn finish(self: Box<Self>, outcome: AttestationOutcome);
 }
 
