@@ -14,6 +14,7 @@ use crate::{
         revocation_list::{RevocationList, RevocationListError},
         risk_evaluator::{
             AndroidAttestationInput, AndroidRiskContext, AndroidRiskDecision, AndroidRiskEvaluator,
+            sanitized_risk_reason,
         },
     },
     utils::{BundleIdentifier, ErrorCode},
@@ -44,6 +45,9 @@ pub enum AndroidAttestationError {
 
     #[error("risk evaluator rejected attestation")]
     RiskRejected,
+
+    #[error("risk evaluator rejected attestation: {0}")]
+    RiskRejectedWithReason(&'static str),
 
     #[error("invalid challenge")]
     InvalidChallenge,
@@ -97,6 +101,8 @@ pub enum AndroidAttestationError {
 pub struct AndroidAttestationOutput {
     pub device_public_key: Vec<u8>,
     pub os_patch_level_delta: Option<u32>,
+    /// The sanitized name of the rule the risk evaluator flagged, if it allowed with a flag.
+    pub risk_flag: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -194,22 +200,22 @@ impl AndroidAttestationService {
                             evaluated_at: SystemTime::now(),
                         };
 
-                        if self.risk_evaluator.evaluate(&risk_context)
-                            == AndroidRiskDecision::Reject
-                        {
-                            Err(AndroidAttestationError::RiskRejected)
-                        } else {
-                            match self
+                        match risk_verdict(self.risk_evaluator.evaluate(&risk_context)) {
+                            Err(rejection) => Err(rejection),
+                            Ok(risk_flag) => match self
                                 .rate_limit_service
                                 .try_incr(&input.token_details.aud, &chain)
                                 .await
                             {
-                                Ok(true) => Ok(output),
+                                Ok(true) => Ok(AndroidAttestationOutput {
+                                    risk_flag,
+                                    ..output
+                                }),
                                 Ok(false) => Err(AndroidAttestationError::RateLimitExceeded),
                                 Err(error) => Err(
                                     AndroidAttestationError::InternalRateLimitServiceTryIncr(error),
                                 ),
-                            }
+                            },
                         }
                     }
                     Err(error) => Err(error),
@@ -349,7 +355,23 @@ impl AndroidAttestationService {
         Ok(AndroidAttestationOutput {
             device_public_key: cert_chain.session_cert().public_key(),
             os_patch_level_delta,
+            risk_flag: None,
         })
+    }
+}
+
+/// The risk evaluator's decision as the attestation sees it: a rejection, or an allowance with
+/// the sanitized name of the rule it flagged, if any.
+fn risk_verdict(
+    decision: AndroidRiskDecision,
+) -> Result<Option<&'static str>, AndroidAttestationError> {
+    match decision {
+        AndroidRiskDecision::Allow => Ok(None),
+        AndroidRiskDecision::Flag(reason) => Ok(Some(sanitized_risk_reason(reason))),
+        AndroidRiskDecision::Reject => Err(AndroidAttestationError::RiskRejected),
+        AndroidRiskDecision::RejectWithReason(reason) => Err(
+            AndroidAttestationError::RiskRejectedWithReason(sanitized_risk_reason(reason)),
+        ),
     }
 }
 
@@ -375,6 +397,7 @@ impl AndroidAttestationError {
             }
             Self::RateLimitExceeded => "rate_limit_exceeded".to_string(),
             Self::RiskRejected => "risk_evaluator_rejected".to_string(),
+            Self::RiskRejectedWithReason(reason) => format!("risk_evaluator_rejected_{reason}"),
             Self::InvalidChallenge => "invalid_challenge".to_string(),
             Self::LowSecurityLevel => "low_security_level".to_string(),
             Self::InconsistentSecurityLevels => "inconsistent_security_levels".to_string(),
@@ -438,6 +461,7 @@ impl AndroidAttestationError {
 
             // Device/attestation rejections: permanent for this key, coarse default message.
             Self::RiskRejected
+            | Self::RiskRejectedWithReason(_)
             | Self::InvalidChallenge
             | Self::LowSecurityLevel
             | Self::InconsistentSecurityLevels
@@ -457,6 +481,7 @@ impl AndroidAttestationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::android::risk_evaluator::MAX_RISK_REASON_BYTES;
 
     #[test]
     fn rejects_strong_box_claim_without_strong_box_chain_shape() {
@@ -505,5 +530,58 @@ mod tests {
             AndroidAttestationError::RiskRejected.to_error_code(),
             ErrorCode::AttestationRejected
         );
+        assert_eq!(
+            AndroidAttestationError::RiskRejectedWithReason("example_rule").to_error_code(),
+            ErrorCode::AttestationRejected
+        );
+    }
+
+    #[test]
+    fn named_risk_rejections_keep_the_shared_prefix() {
+        assert_eq!(
+            AndroidAttestationError::RiskRejected.reason_tag(),
+            "risk_evaluator_rejected"
+        );
+        assert_eq!(
+            AndroidAttestationError::RiskRejectedWithReason("example_rule").reason_tag(),
+            "risk_evaluator_rejected_example_rule"
+        );
+    }
+
+    #[test]
+    fn risk_decisions_reject_or_allow_with_a_sanitized_flag() {
+        assert!(matches!(risk_verdict(AndroidRiskDecision::Allow), Ok(None)));
+        assert!(matches!(
+            risk_verdict(AndroidRiskDecision::Flag("example_rule")),
+            Ok(Some("example_rule"))
+        ));
+        assert!(matches!(
+            risk_verdict(AndroidRiskDecision::Flag("Example Rule")),
+            Ok(Some("invalid_reason"))
+        ));
+        assert!(matches!(
+            risk_verdict(AndroidRiskDecision::Reject),
+            Err(AndroidAttestationError::RiskRejected)
+        ));
+        assert!(matches!(
+            risk_verdict(AndroidRiskDecision::RejectWithReason("example_rule")),
+            Err(AndroidAttestationError::RiskRejectedWithReason(
+                "example_rule"
+            ))
+        ));
+    }
+
+    #[test]
+    fn malformed_risk_reasons_are_not_forwarded() {
+        assert_eq!(sanitized_risk_reason("example_rule_2"), "example_rule_2");
+        assert_eq!(sanitized_risk_reason(""), "invalid_reason");
+        assert_eq!(sanitized_risk_reason("Has Space"), "invalid_reason");
+        assert_eq!(sanitized_risk_reason("example-rule"), "invalid_reason");
+        assert_eq!(sanitized_risk_reason("Example"), "invalid_reason");
+        assert_eq!(sanitized_risk_reason("r\u{e9}gle"), "invalid_reason");
+        let longest: &'static str = Box::leak("a".repeat(MAX_RISK_REASON_BYTES).into_boxed_str());
+        assert_eq!(sanitized_risk_reason(longest), longest);
+        let long: &'static str = Box::leak("a".repeat(MAX_RISK_REASON_BYTES + 1).into_boxed_str());
+        assert_eq!(sanitized_risk_reason(long), "invalid_reason");
     }
 }
